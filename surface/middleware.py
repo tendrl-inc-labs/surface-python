@@ -27,12 +27,16 @@ Usage (decorator — per-route control)::
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
+import sys
 from typing import Any, Callable, Sequence
 
 from .models import SOURCES
 
 logger = logging.getLogger("surface.middleware")
+
+_UNSCANNED = {"error": "security scan unavailable"}
 
 
 def _rejected(safety_score: Any, reject_levels: set[str]) -> bool:
@@ -55,6 +59,56 @@ def _source_kw(source: str | None) -> dict:
     if source not in SOURCES:
         raise ValueError(f"source must be one of {', '.join(SOURCES)}")
     return {"context": {"source": source}}
+
+
+def _looks_like_request(value: Any) -> bool:
+    """True for a Starlette/FastAPI, Flask or Django request object."""
+    return hasattr(value, "method") and hasattr(value, "headers") and (
+        hasattr(value, "body") or hasattr(value, "get_data")
+    )
+
+
+def _find_request(args: tuple, kwargs: dict) -> Any:
+    """The request a handler is serving, or None.
+
+    FastAPI and Django pass it as an argument, under any name. Flask views take
+    no request argument, so it comes from ``flask.request``.
+    """
+    for value in (kwargs.get("request"), *args, *kwargs.values()):
+        if value is not None and _looks_like_request(value):
+            return value
+    flask = sys.modules.get("flask")
+    if flask is not None and flask.has_request_context():
+        return flask.request
+    return None
+
+
+def _sync_body(request: Any) -> bytes:
+    """The raw body of a request, from a handler that is not ``async``."""
+    if hasattr(request, "get_data"):  # Flask
+        return request.get_data()
+    body = getattr(request, "body", None)
+    if callable(body):  # Starlette: a sync handler runs in a worker thread
+        import anyio
+
+        return anyio.from_thread.run(body)
+    if isinstance(body, bytes):  # Django
+        return body
+    return request.data
+
+
+def _respond(request: Any, status: int, data: dict, headers: dict | None = None) -> Any:
+    """A JSON error response in the shape the request's framework expects."""
+    kind = type(request).__module__.split(".")[0]
+    if kind in ("starlette", "fastapi"):
+        from starlette.responses import JSONResponse
+
+        return JSONResponse(data, status_code=status, headers=headers)
+    if kind == "django":
+        from django.http import JsonResponse
+
+        return JsonResponse(data, status=status, headers=headers)
+    return (data, status, headers) if headers else (data, status)
 
 
 def scan_request(
@@ -88,110 +142,76 @@ def scan_request(
     reject_levels = {reject.lower()} if isinstance(reject, str) else {r.lower() for r in reject}
     scan_kw = _source_kw(source)
 
+    def _no_request(func: Callable) -> Any:
+        logger.warning(
+            "scan_request: %s has no request object, so nothing was scanned. "
+            "Give the handler a Request parameter.",
+            getattr(func, "__name__", "handler"),
+        )
+        return None if fail_open else (_UNSCANNED, 503)
+
+    def _unavailable(request: Any, error: Exception) -> Any:
+        if on_error:
+            on_error(request, error)
+        return None if fail_open else _respond(request, 503, _UNSCANNED)
+
+    def _verdict(request: Any, result: Any) -> Any:
+        if not (hasattr(result, "safety_score") and _rejected(result.safety_score, reject_levels)):
+            return None
+        if on_threat:
+            on_threat(request, result)
+        scan_id = getattr(result, "request_id", "") or ""
+        return _respond(
+            request,
+            403,
+            {
+                "error": "request blocked by security scan",
+                "threatLevel": result.safety_score.threat_level,
+                "threat": result.safety_score.primary_threat,
+            },
+            {"X-Surface-Scan-Id": scan_id} if scan_id else None,
+        )
+
     def decorator(func: Callable) -> Callable:
         @functools.wraps(func)
         async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-            # Find the request object (FastAPI/Starlette pass it as first arg or kwarg)
-            request = kwargs.get("request") or (args[0] if args else None)
-            if request is None or not hasattr(request, "body"):
-                return await func(*args, **kwargs)
+            request = _find_request(args, kwargs)
+            if request is None:
+                return _no_request(func) or await func(*args, **kwargs)
 
             try:
-                body = await request.body()
-            except Exception:
-                if fail_open:
+                body = getattr(request, "body", None)
+                body = await body() if inspect.iscoroutinefunction(body) else _sync_body(request)
+                if len(body) == 0 or len(body) < min_size:
                     return await func(*args, **kwargs)
-                from starlette.responses import JSONResponse
-
-                return JSONResponse(
-                    {"error": "failed to read request body"}, status_code=500
-                )
-
-            if len(body) < min_size or len(body) == 0:
-                return await func(*args, **kwargs)
-
-            try:
-                # Use async client if available, otherwise sync
-                if hasattr(client, "scan_payload") and not hasattr(
-                    client, "__aenter__"
-                ):
-                    result = client.scan_payload(body, label, **scan_kw)
-                else:
-                    result = await client.scan_payload(body, label, **scan_kw)
+                result = client.scan_payload(body, label, **scan_kw)
+                if inspect.isawaitable(result):
+                    result = await result
             except Exception as e:
-                if on_error:
-                    on_error(request, e)
-                if fail_open:
-                    return await func(*args, **kwargs)
-                from starlette.responses import JSONResponse
+                return _unavailable(request, e) or await func(*args, **kwargs)
 
-                return JSONResponse(
-                    {"error": "security scan unavailable"}, status_code=503
-                )
-
-            if hasattr(result, "safety_score") and _rejected(result.safety_score, reject_levels):
-                if on_threat:
-                    on_threat(request, result)
-                from starlette.responses import JSONResponse
-
-                return JSONResponse(
-                    {
-                        "error": "request blocked by security scan",
-                        "threatLevel": result.safety_score.threat_level,
-                        "threat": result.safety_score.primary_threat,
-                    },
-                    status_code=403,
-                    headers={
-                        "X-Surface-Scan-Id": getattr(result, "request_id", "") or ""
-                    },
-                )
-
-            return await func(*args, **kwargs)
+            return _verdict(request, result) or await func(*args, **kwargs)
 
         @functools.wraps(func)
         def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
-            request = kwargs.get("request") or (args[0] if args else None)
+            request = _find_request(args, kwargs)
             if request is None:
-                return func(*args, **kwargs)
+                return _no_request(func) or func(*args, **kwargs)
 
             try:
-                if hasattr(request, "get_data"):
-                    body = request.get_data()  # Flask
-                elif hasattr(request, "data"):
-                    body = request.data  # Django
-                else:
+                body = _sync_body(request)
+                if len(body) == 0 or len(body) < min_size:
                     return func(*args, **kwargs)
-            except Exception:
-                if fail_open:
-                    return func(*args, **kwargs)
-                return {"error": "failed to read request body"}, 500
-
-            if len(body) < min_size or len(body) == 0:
-                return func(*args, **kwargs)
-
-            try:
                 result = client.scan_payload(body, label, **scan_kw)
+                if inspect.isawaitable(result):
+                    result.close()
+                    raise TypeError("a sync handler needs SurfaceClient, not AsyncSurfaceClient")
             except Exception as e:
-                if on_error:
-                    on_error(request, e)
-                if fail_open:
-                    return func(*args, **kwargs)
-                return {"error": "security scan unavailable"}, 503
+                return _unavailable(request, e) or func(*args, **kwargs)
 
-            if hasattr(result, "safety_score") and _rejected(result.safety_score, reject_levels):
-                if on_threat:
-                    on_threat(request, result)
-                return {
-                    "error": "request blocked by security scan",
-                    "threatLevel": result.safety_score.threat_level,
-                    "threat": result.safety_score.primary_threat,
-                }, 403
+            return _verdict(request, result) or func(*args, **kwargs)
 
-            return func(*args, **kwargs)
-
-        import asyncio
-
-        if asyncio.iscoroutinefunction(func):
+        if inspect.iscoroutinefunction(func):
             return async_wrapper
         return sync_wrapper
 
@@ -269,20 +289,14 @@ class ScanMiddleware:
 
         # Collect the request body
         body_parts: list[bytes] = []
-        body_complete = False
-
-        async def receive_wrapper() -> dict:
-            nonlocal body_complete
+        while True:
             message = await receive()
+            if message["type"] == "http.disconnect":
+                return  # the client left mid-body; there is no one to answer
             if message["type"] == "http.request":
                 body_parts.append(message.get("body", b""))
                 if not message.get("more_body", False):
-                    body_complete = True
-            return message
-
-        # Buffer the body by consuming receive messages
-        while not body_complete:
-            await receive_wrapper()
+                    break
 
         body = b"".join(body_parts)
 
